@@ -3,6 +3,7 @@ export interface HttpClientOptions {
   sourceName?: string;
   apiKey: string;
   apiBaseUrl?: string;
+  /** Has no effect. Kept so existing callers still type-check. */
   endpoint?: string;
   debug?: boolean;
   /**
@@ -43,6 +44,8 @@ const supportsTimeoutSignal = (): boolean =>
   typeof AbortSignal !== "undefined" &&
   typeof AbortSignal.timeout === "function";
 
+const LOOPBACK_HOST = /^(localhost|.+\.localhost|127(\.\d+){3}|\[::1\])$/;
+
 export class NetworkError extends Error {
   name = "NetworkError";
 
@@ -78,13 +81,15 @@ export class HttpClient {
   public constructor(options: HttpClientOptions) {
     const { sourceName, sourceToken, apiKey } = options;
     if (!sourceToken && !sourceName) {
-      throw "Ingestion source is not configured. sourceToken or sourceName is not set.";
+      throw new Error(
+        "Ingestion source is not configured. sourceToken or sourceName is not set.",
+      );
     }
     if (sourceName && sourceToken) {
-      throw "Only one of sourceName or sourceToken can be set.";
+      throw new Error("Only one of sourceName or sourceToken can be set.");
     }
     if (!apiKey || apiKey == "") {
-      throw "Ingestion API key is not configured.";
+      throw new Error("Ingestion API key is not configured.");
     }
     this.sourceName = sourceName;
     this.sourceToken = sourceToken;
@@ -106,25 +111,36 @@ export class HttpClient {
     }
     this.apiKey = apiKey;
     this.apiBaseUrl = options.apiBaseUrl ?? "https://api.logflare.app";
+    const { protocol, hostname } = new URL(this.apiBaseUrl);
+    if (protocol !== "https:" && protocol !== "http:") {
+      throw new Error("apiBaseUrl must be an http or https URL.");
+    }
+    if (this.debug && protocol === "http:" && !LOOPBACK_HOST.test(hostname)) {
+      console.warn(
+        "Logflare apiBaseUrl uses http, so the API key is sent unencrypted.",
+      );
+    }
     this.onError = options.onError;
   }
 
   public async postLogEvents(batch: object[]) {
-    let path;
-    if (this.sourceToken) {
-      // sourceToken takes precedence
-      path = `/logs?source=${this.sourceToken}`;
-    } else {
-      path = `/logs?source_name=${this.sourceName}`;
-    }
     const payload = { batch };
     try {
-      const url = new URL(path, this.apiBaseUrl);
+      const { origin, pathname } = new URL(this.apiBaseUrl);
+      // Used in error messages, so it leaves out the source.
+      const target = `${origin}${pathname.replace(/\/$/, "")}/logs`;
+      const query = new URLSearchParams(
+        this.sourceToken
+          ? { source: this.sourceToken }
+          : { source_name: `${this.sourceName}` },
+      );
       const signal = this.timeoutSignal();
 
-      const response = await fetch(url.toString(), {
+      const response = await fetch(`${target}?${query}`, {
         body: JSON.stringify(payload),
         method: "POST",
+        // Never forward the API key. Cloudflare Workers reject "error".
+        redirect: "manual",
         headers: {
           Accept: "application/json, text/plain, */*",
           "Content-Type": "application/json",
@@ -133,11 +149,19 @@ export class HttpClient {
         ...(signal && { signal }),
       });
 
+      // Browsers hide the status of a redirect.
+      if (
+        response.type === "opaqueredirect" ||
+        (response.status >= 300 && response.status < 400)
+      ) {
+        throw new Error(`Redirect from "${target}" was not followed`);
+      }
+
       const data = await response.json();
 
       if (!response.ok) {
         throw new NetworkError(
-          `Network response was not ok for "${url}"`,
+          `Network response was not ok for "${target}"`,
           response,
           data,
         );

@@ -1,6 +1,6 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { HttpClient, NetworkError } from "./main";
+import { HttpClient, NetworkError, type HttpClientOptions } from "./main";
 import {
   vi,
   describe,
@@ -81,6 +81,7 @@ describe("HttpClient", () => {
       {
         body: JSON.stringify({ batch: [le] }),
         method: "POST",
+        redirect: "manual",
         headers: {
           Accept: "application/json, text/plain, */*",
           "Content-Type": "application/json",
@@ -108,6 +109,7 @@ describe("HttpClient", () => {
       {
         body: JSON.stringify({ batch: [le] }),
         method: "POST",
+        redirect: "manual",
         headers: {
           Accept: "application/json, text/plain, */*",
           "Content-Type": "application/json",
@@ -543,4 +545,155 @@ describe("HttpClient request timeout", () => {
       expect(warn).not.toHaveBeenCalled();
     },
   );
+});
+
+describe("HttpClient request target", () => {
+  const le = { message: "info log msg" };
+  let status: number;
+  let requests: (string | undefined)[];
+  let server: http.Server;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    globalThis.fetch = realFetch;
+    server = http.createServer((req, res) => {
+      requests.push(req.url);
+      res.writeHead(req.url === "/moved" ? 200 : status, {
+        Location: "/moved",
+      });
+      res.end(JSON.stringify(apiResponseSuccess));
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  });
+
+  afterAll(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  });
+
+  beforeEach(() => {
+    status = 200;
+    requests = [];
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const createClient = (options: Partial<HttpClientOptions> = {}) =>
+    new HttpClient({
+      apiKey: testApiKey,
+      apiBaseUrl: baseUrl,
+      ...(!options.sourceName && { sourceToken: testSourceToken }),
+      ...options,
+    });
+
+  it.each([301, 302, 303, 307, 308])(
+    "reports a %s redirect without following it",
+    async (redirectStatus) => {
+      status = redirectStatus;
+
+      const result = await createClient().postLogEvents([le]);
+
+      expect(requests).toHaveLength(1);
+      expect(result).toStrictEqual(
+        new Error(`Redirect from "${baseUrl}/logs" was not followed`),
+      );
+    },
+  );
+
+  it("reports an opaque redirect", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      type: "opaqueredirect",
+      status: 0,
+    } as Response);
+
+    const result = await createClient().postLogEvents([le]);
+
+    expect((result as Error).message).toContain("was not followed");
+  });
+
+  it.each([
+    ["sourceToken", "source"],
+    ["sourceName", "source_name"],
+  ])("encodes reserved characters in %s", async (option, param) => {
+    const value = "a b&c=d#e+f%20é";
+
+    await createClient({ [option]: value }).postLogEvents([le]);
+
+    const { searchParams } = new URL(requests[0]!, baseUrl);
+    expect(Array.from(searchParams)).toStrictEqual([[param, value]]);
+  });
+
+  it.each([
+    ["", "/logs"],
+    ["/", "/logs"],
+    ["/a/b", "/a/b/logs"],
+    ["/a/b/?x=1#y", "/a/b/logs"],
+  ])("posts to the base URL path %j as %s", async (path, expected) => {
+    const result = await createClient({
+      apiBaseUrl: baseUrl + path,
+      endpoint: "/ignored",
+    }).postLogEvents([le]);
+
+    expect(result).toStrictEqual(apiResponseSuccess);
+    expect(requests).toStrictEqual([`${expected}?source=${testSourceToken}`]);
+  });
+
+  it.each(["ftp://example.com", "example.com", ""])(
+    "rejects %j as apiBaseUrl",
+    (apiBaseUrl) => {
+      expect(() => createClient({ apiBaseUrl })).toThrow(Error);
+    },
+  );
+
+  it.each([
+    ["http://example.com", true, 1],
+    ["http://127.example.com", true, 1],
+    ["http://example.com", false, 0],
+    [undefined, true, 0],
+    ["https://example.com", true, 0],
+    ["http://localhost:4000", true, 0],
+    ["http://logflare.localhost", true, 0],
+    ["http://127.0.0.1:4000", true, 0],
+    ["http://[::1]:4000", true, 0],
+  ])(
+    "with apiBaseUrl %s and debug %s, warns %i times",
+    (apiBaseUrl, debug, times) => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+      createClient({ apiBaseUrl, debug });
+
+      expect(warn).toHaveBeenCalledTimes(times);
+    },
+  );
+
+  it.each([
+    { apiKey: testApiKey },
+    { apiKey: testApiKey, sourceToken: "a", sourceName: "b" },
+    { apiKey: "", sourceToken: "a" },
+  ])("throws an Error for invalid options %j", (options) => {
+    let thrown: unknown;
+    try {
+      new HttpClient(options);
+    } catch (e) {
+      thrown = e;
+    }
+
+    expect(thrown).toBeInstanceOf(Error);
+  });
+
+  it("leaves the source out of the NetworkError message", async () => {
+    status = 406;
+
+    const result = await createClient().postLogEvents([le]);
+
+    expect(result).toBeInstanceOf(NetworkError);
+    expect((result as NetworkError).message).toBe(
+      `Network response was not ok for "${baseUrl}/logs"`,
+    );
+  });
 });
