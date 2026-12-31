@@ -28,7 +28,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/logflare/logflare-transport-core-js.git"
+    "url": "git+https://github.com/Logflare/logflare-transport-core-js.git"
   },
   "bugs": {
     "url": "https://github.com/Logflare/logflare-transport-core-js/issues"
