@@ -12,6 +12,9 @@
     "/src"
   ],
   "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  },
   "devDependencies": {
     "@types/node": "^22.15.29",
     "prettier": "^3.5.3",
