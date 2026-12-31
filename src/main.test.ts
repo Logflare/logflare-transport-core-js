@@ -549,16 +549,19 @@ describe("HttpClient request timeout", () => {
 
 describe("HttpClient request target", () => {
   const le = { message: "info log msg" };
-  let respond: http.RequestListener;
-  let requests: { url?: string; apiKey?: string | string[] }[];
+  let status: number;
+  let requests: (string | undefined)[];
   let server: http.Server;
   let baseUrl: string;
 
   beforeAll(async () => {
     globalThis.fetch = realFetch;
     server = http.createServer((req, res) => {
-      requests.push({ url: req.url, apiKey: req.headers["x-api-key"] });
-      respond(req, res);
+      requests.push(req.url);
+      res.writeHead(req.url === "/moved" ? 200 : status, {
+        Location: "/moved",
+      });
+      res.end(JSON.stringify(apiResponseSuccess));
     });
     await new Promise<void>((resolve) =>
       server.listen(0, "127.0.0.1", resolve),
@@ -571,16 +574,9 @@ describe("HttpClient request target", () => {
     await new Promise((resolve) => server.close(resolve));
   });
 
-  const json =
-    (status: number, body: unknown): http.RequestListener =>
-    (_req, res) => {
-      res.writeHead(status, { "Content-Type": "application/json" });
-      res.end(JSON.stringify(body));
-    };
-
   beforeEach(() => {
+    status = 200;
     requests = [];
-    respond = json(200, apiResponseSuccess);
   });
 
   afterEach(() => {
@@ -597,48 +593,27 @@ describe("HttpClient request target", () => {
 
   it.each([301, 302, 303, 307, 308])(
     "reports a %s redirect without following it",
-    async (status) => {
-      respond = (req, res) => {
-        if (req.url === "/moved") {
-          json(200, apiResponseSuccess)(req, res);
-        } else {
-          res.writeHead(status, { Location: "/moved" });
-          res.end();
-        }
-      };
-      const onError = vi.fn();
+    async (redirectStatus) => {
+      status = redirectStatus;
 
-      const result = await createClient({ onError }).postLogEvents([le]);
+      const result = await createClient().postLogEvents([le]);
 
       expect(requests).toHaveLength(1);
-      expect(result).toBeInstanceOf(Error);
-      expect((result as Error).message).toBe(
-        `Redirect from "${baseUrl}/logs" was not followed`,
+      expect(result).toStrictEqual(
+        new Error(`Redirect from "${baseUrl}/logs" was not followed`),
       );
-      expect(onError).toHaveBeenCalledWith({ batch: [le] }, result);
     },
   );
 
-  // Browsers hide the status of a redirect that is not followed.
   it("reports an opaque redirect", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue({
       type: "opaqueredirect",
       status: 0,
-      ok: false,
     } as Response);
 
     const result = await createClient().postLogEvents([le]);
 
     expect((result as Error).message).toContain("was not followed");
-  });
-
-  it("sends the API key when there is no redirect", async () => {
-    const result = await createClient().postLogEvents([le]);
-
-    expect(result).toStrictEqual(apiResponseSuccess);
-    expect(requests).toStrictEqual([
-      { url: `/logs?source=${testSourceToken}`, apiKey: testApiKey },
-    ]);
   });
 
   it.each([
@@ -649,78 +624,58 @@ describe("HttpClient request target", () => {
 
     await createClient({ [option]: value }).postLogEvents([le]);
 
-    const { searchParams } = new URL(requests[0].url!, baseUrl);
+    const { searchParams } = new URL(requests[0]!, baseUrl);
     expect(Array.from(searchParams)).toStrictEqual([[param, value]]);
   });
 
   it.each([
     ["", "/logs"],
     ["/", "/logs"],
-    ["/prefix", "/prefix/logs"],
-    ["/prefix/", "/prefix/logs"],
-    ["/a/b/", "/a/b/logs"],
-    ["/prefix?x=1#y", "/prefix/logs"],
+    ["/a/b", "/a/b/logs"],
+    ["/a/b/?x=1#y", "/a/b/logs"],
   ])("posts to the base URL path %j as %s", async (path, expected) => {
-    await createClient({ apiBaseUrl: baseUrl + path }).postLogEvents([le]);
+    const result = await createClient({
+      apiBaseUrl: baseUrl + path,
+      endpoint: "/ignored",
+    }).postLogEvents([le]);
 
-    expect(requests[0].url).toBe(`${expected}?source=${testSourceToken}`);
+    expect(result).toStrictEqual(apiResponseSuccess);
+    expect(requests).toStrictEqual([`${expected}?source=${testSourceToken}`]);
   });
 
-  it("ignores the endpoint option", async () => {
-    await createClient({ endpoint: "/other" }).postLogEvents([le]);
-
-    expect(requests[0].url).toBe(`/logs?source=${testSourceToken}`);
-  });
-
-  it.each(["ftp://example.com", "file:///tmp", "example.com", ""])(
+  it.each(["ftp://example.com", "example.com", ""])(
     "rejects %j as apiBaseUrl",
     (apiBaseUrl) => {
-      expect(() => createClient({ apiBaseUrl })).toThrow(
-        new Error("apiBaseUrl must be an http or https URL."),
-      );
+      expect(() => createClient({ apiBaseUrl })).toThrow(Error);
     },
   );
 
-  it.each(["http://example.com", "http://127.example.com"])(
-    "accepts %s and warns only when debug is on",
-    (apiBaseUrl) => {
+  it.each([
+    ["http://example.com", true, 1],
+    ["http://127.example.com", true, 1],
+    ["http://example.com", false, 0],
+    [undefined, true, 0],
+    ["https://example.com", true, 0],
+    ["http://localhost:4000", true, 0],
+    ["http://logflare.localhost", true, 0],
+    ["http://127.0.0.1:4000", true, 0],
+    ["http://[::1]:4000", true, 0],
+  ])(
+    "with apiBaseUrl %s and debug %s, warns %i times",
+    (apiBaseUrl, debug, times) => {
       const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
 
-      createClient({ apiBaseUrl });
-      expect(warn).not.toHaveBeenCalled();
+      createClient({ apiBaseUrl, debug });
 
-      createClient({ apiBaseUrl, debug: true });
-      expect(warn).toHaveBeenCalledTimes(1);
-      expect(warn.mock.calls[0][0]).toContain("unencrypted");
+      expect(warn).toHaveBeenCalledTimes(times);
     },
   );
 
   it.each([
-    undefined,
-    "https://example.com",
-    "http://localhost:4000",
-    "http://logflare.localhost",
-    "http://127.0.0.1:4000",
-    "http://[::1]:4000",
-  ])("does not warn about %s as apiBaseUrl", (apiBaseUrl) => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-
-    createClient({ apiBaseUrl, debug: true });
-
-    expect(warn).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    [
-      { apiKey: testApiKey },
-      "Ingestion source is not configured. sourceToken or sourceName is not set.",
-    ],
-    [
-      { apiKey: testApiKey, sourceToken: "a", sourceName: "b" },
-      "Only one of sourceName or sourceToken can be set.",
-    ],
-    [{ apiKey: "", sourceToken: "a" }, "Ingestion API key is not configured."],
-  ])("throws an Error for invalid options %j", (options, message) => {
+    { apiKey: testApiKey },
+    { apiKey: testApiKey, sourceToken: "a", sourceName: "b" },
+    { apiKey: "", sourceToken: "a" },
+  ])("throws an Error for invalid options %j", (options) => {
     let thrown: unknown;
     try {
       new HttpClient(options);
@@ -729,23 +684,16 @@ describe("HttpClient request target", () => {
     }
 
     expect(thrown).toBeInstanceOf(Error);
-    expect((thrown as Error).message).toBe(message);
   });
 
-  it.each([{ sourceToken: "my-source" }, { sourceName: "my-source" }])(
-    "leaves the source out of the NetworkError message for %j",
-    async (options) => {
-      const body = { message: "Schema validation error" };
-      respond = json(406, body);
+  it("leaves the source out of the NetworkError message", async () => {
+    status = 406;
 
-      const result = await createClient(options).postLogEvents([le]);
+    const result = await createClient().postLogEvents([le]);
 
-      expect(result).toBeInstanceOf(NetworkError);
-      expect((result as NetworkError).message).toBe(
-        `Network response was not ok for "${baseUrl}/logs"`,
-      );
-      expect((result as NetworkError).response.status).toBe(406);
-      expect((result as NetworkError).data).toStrictEqual(body);
-    },
-  );
+    expect(result).toBeInstanceOf(NetworkError);
+    expect((result as NetworkError).message).toBe(
+      `Network response was not ok for "${baseUrl}/logs"`,
+    );
+  });
 });

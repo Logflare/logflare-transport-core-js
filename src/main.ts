@@ -46,19 +46,6 @@ const supportsTimeoutSignal = (): boolean =>
 
 const LOOPBACK_HOST = /^(localhost|.+\.localhost|127(\.\d+){3}|\[::1\])$/;
 
-const parseBaseUrl = (apiBaseUrl: string): URL => {
-  let url: URL | undefined;
-  try {
-    url = new URL(apiBaseUrl);
-  } catch {
-    // Reported below.
-  }
-  if (!url || (url.protocol !== "https:" && url.protocol !== "http:")) {
-    throw new Error("apiBaseUrl must be an http or https URL.");
-  }
-  return url;
-};
-
 export class NetworkError extends Error {
   name = "NetworkError";
 
@@ -124,10 +111,13 @@ export class HttpClient {
     }
     this.apiKey = apiKey;
     this.apiBaseUrl = options.apiBaseUrl ?? "https://api.logflare.app";
-    const { protocol, hostname } = parseBaseUrl(this.apiBaseUrl);
+    const { protocol, hostname } = new URL(this.apiBaseUrl);
+    if (protocol !== "https:" && protocol !== "http:") {
+      throw new Error("apiBaseUrl must be an http or https URL.");
+    }
     if (this.debug && protocol === "http:" && !LOOPBACK_HOST.test(hostname)) {
       console.warn(
-        "Logflare apiBaseUrl uses http, so the API key and logs are sent unencrypted. Use https if the server supports it.",
+        "Logflare apiBaseUrl uses http, so the API key is sent unencrypted.",
       );
     }
     this.onError = options.onError;
@@ -136,25 +126,20 @@ export class HttpClient {
   public async postLogEvents(batch: object[]) {
     const payload = { batch };
     try {
-      const url = parseBaseUrl(this.apiBaseUrl);
-      url.pathname = `${url.pathname.replace(/\/$/, "")}/logs`;
-      url.search = "";
-      url.hash = "";
-      // Error messages use this, to keep the source out of logs.
-      const target = `${url.origin}${url.pathname}`;
-      if (this.sourceToken) {
-        // sourceToken takes precedence
-        url.searchParams.set("source", this.sourceToken);
-      } else {
-        url.searchParams.set("source_name", `${this.sourceName}`);
-      }
+      const { origin, pathname } = new URL(this.apiBaseUrl);
+      // Used in error messages, so it leaves out the source.
+      const target = `${origin}${pathname.replace(/\/$/, "")}/logs`;
+      const query = new URLSearchParams(
+        this.sourceToken
+          ? { source: this.sourceToken }
+          : { source_name: `${this.sourceName}` },
+      );
       const signal = this.timeoutSignal();
 
-      const response = await fetch(url.toString(), {
+      const response = await fetch(`${target}?${query}`, {
         body: JSON.stringify(payload),
         method: "POST",
-        // Following a redirect could send the API key to another host.
-        // Not "error", because Cloudflare Workers reject that value.
+        // Never forward the API key. Cloudflare Workers reject "error".
         redirect: "manual",
         headers: {
           Accept: "application/json, text/plain, */*",
@@ -164,7 +149,7 @@ export class HttpClient {
         ...(signal && { signal }),
       });
 
-      // Browsers report a redirect as "opaqueredirect" with status 0.
+      // Browsers hide the status of a redirect.
       if (
         response.type === "opaqueredirect" ||
         (response.status >= 300 && response.status < 400)
